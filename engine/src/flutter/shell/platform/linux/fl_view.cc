@@ -674,8 +674,6 @@ static gboolean handle_key_event(FlView* self, GdkEventKey* key_event) {
   fl_keyboard_manager_handle_event(
       fl_engine_get_keyboard_manager(self->engine), event, self->cancellable,
       [](GObject* object, GAsyncResult* result, gpointer user_data) {
-        FlView* self = FL_VIEW(user_data);
-
         g_autoptr(FlKeyEvent) redispatch_event = nullptr;
         g_autoptr(GError) error = nullptr;
         if (!fl_keyboard_manager_handle_event_finish(
@@ -688,6 +686,9 @@ static gboolean handle_key_event(FlView* self, GdkEventKey* key_event) {
           g_warning("Failed to handle key event: %s", error->message);
         }
 
+        // Only use the view once the request is known not to be cancelled:
+        // the view cancels it when disposed, and may already be freed.
+        FlView* self = FL_VIEW(user_data);
         if (redispatch_event != nullptr) {
           if (!fl_text_input_handler_filter_keypress(
                   fl_engine_get_text_input_handler(self->engine),

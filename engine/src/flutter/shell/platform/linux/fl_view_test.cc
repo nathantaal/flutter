@@ -12,6 +12,7 @@
 #include "flutter/shell/platform/linux/fl_renderable.h"
 #include "flutter/shell/platform/linux/fl_text_input_handler.h"
 #include "flutter/shell/platform/linux/fl_view_private.h"
+#include "flutter/shell/platform/linux/testing/fl_mock_binary_messenger.h"
 #include "flutter/shell/platform/linux/testing/fl_test.h"
 #include "flutter/shell/platform/linux/testing/fl_test_gtk_logs.h"
 #include "flutter/shell/platform/linux/testing/mock_gtk.h"
@@ -324,4 +325,94 @@ TEST_F(FlViewTest, DestroyViewWithSeparateEngine) {
 
   fl_gtk_widget_destroy(GTK_WIDGET(view1));
   g_object_unref(view1);
+}
+
+// Check that a key event still being handled when its view is destroyed does
+// not use the destroyed view once it completes.
+TEST_F(FlViewTest, KeyEventCompletesAfterDestroy) {
+  ::testing::NiceMock<flutter::testing::MockGtk> mock_gtk;
+
+  g_autoptr(FlMockBinaryMessenger) messenger = fl_mock_binary_messenger_new();
+  g_autoptr(FlEngine) engine =
+      fl_engine_new_with_binary_messenger(FL_BINARY_MESSENGER(messenger));
+
+  // Hold the framework's responses so the event is still pending when the
+  // view is destroyed.
+  g_autoptr(GPtrArray) channel_calls =
+      g_ptr_array_new_with_free_func(g_object_unref);
+  fl_mock_binary_messenger_set_json_message_channel(
+      messenger, "flutter/keyevent",
+      [](FlMockBinaryMessenger* messenger, GTask* task, FlValue* message,
+         gpointer user_data) {
+        g_ptr_array_add(static_cast<GPtrArray*>(user_data), g_object_ref(task));
+        return static_cast<FlValue*>(nullptr);
+      },
+      channel_calls);
+  FlutterKeyEventCallback embedder_callback = nullptr;
+  void* embedder_user_data = nullptr;
+  fl_engine_get_embedder_api(engine)->SendKeyEvent = MOCK_ENGINE_PROC(
+      SendKeyEvent, ([&embedder_callback, &embedder_user_data](
+                         auto engine, const FlutterKeyEvent* event,
+                         FlutterKeyEventCallback callback, void* user_data) {
+        embedder_callback = callback;
+        embedder_user_data = user_data;
+        return kSuccess;
+      }));
+  fl_engine_get_embedder_api(engine)->AddView = MOCK_ENGINE_PROC(
+      AddView, ([](auto engine, const FlutterAddViewInfo* info) {
+        FlutterAddViewResult result = {
+            .struct_size = sizeof(FlutterAddViewResult),
+            .added = true,
+            .user_data = info->user_data};
+        info->add_view_callback(&result);
+        return kSuccess;
+      }));
+  fl_engine_get_embedder_api(engine)->RemoveView = MOCK_ENGINE_PROC(
+      RemoveView, ([](auto engine, const FlutterRemoveViewInfo* info) {
+        FlutterRemoveViewResult result = {
+            .struct_size = sizeof(FlutterRemoveViewResult),
+            .removed = true,
+            .user_data = info->user_data};
+        info->remove_view_callback(&result);
+        return kSuccess;
+      }));
+  StartEngine(engine);
+
+  FlView* view = fl_view_new_for_engine(engine);
+  g_object_ref_sink(view);
+
+  GdkEvent* event = gdk_event_new(GDK_KEY_PRESS);
+  event->key.keyval = GDK_KEY_Escape;
+  event->key.hardware_keycode = 9;
+  gboolean handled = FALSE;
+  g_signal_emit_by_name(view, "key-press-event", event, &handled);
+  gdk_event_free(event);
+  EXPECT_TRUE(handled);
+  ASSERT_NE(embedder_callback, nullptr);
+  ASSERT_EQ(channel_calls->len, 1u);
+
+  // Destroy and free the view, as when a key closes its window.
+  gboolean finalized = FALSE;
+  g_object_weak_ref(
+      G_OBJECT(view),
+      [](gpointer data, GObject* object) {
+        *static_cast<gboolean*>(data) = TRUE;
+      },
+      &finalized);
+  fl_gtk_widget_destroy(GTK_WIDGET(view));
+  g_object_unref(view);
+  ASSERT_TRUE(finalized);
+
+  // Neither handles the event, which would redispatch it to the view.
+  embedder_callback(false, embedder_user_data);
+  g_autoptr(FlValue) response = fl_value_new_map();
+  fl_value_set_string_take(response, "handled", fl_value_new_bool(FALSE));
+  fl_mock_binary_messenger_json_message_channel_respond(
+      messenger, static_cast<GTask*>(g_ptr_array_index(channel_calls, 0)),
+      response);
+  while (g_main_context_iteration(nullptr, FALSE)) {
+  }
+
+  EXPECT_FALSE(
+      flutter::testing::fl_has_received_gtk_log_level(G_LOG_LEVEL_CRITICAL));
 }
